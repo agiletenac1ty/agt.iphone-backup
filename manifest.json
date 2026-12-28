@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "agt.iphone-backup",
+  "name": "iPhone Backup",
+  "version": "1.0.0",
+  "author": "agt",
+  "license": "MIT",
+  "description": "Back up and restore an iPhone over USB. Requires libimobiledevice and usbmuxd.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "iPhone Backup",
+    "description": "Pair, back up, and restore an iPhone. Requires the libimobiledevice and usbmuxd packages.",
+    "category": "Files",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "backupDir": "",
+      "encryptBackup": false,
+      "pollIntervalSec": 5
+    },
+    "schema": [
+      {
+        "key": "backupDir",
+        "type": "string",
+        "label": "Backup folder",
+        "defaultValue": ""
+      },
+      {
+        "key": "encryptBackup",
+        "type": "boolean",
+        "label": "Encrypt backup",
+        "defaultValue": false
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Device poll interval (seconds)",
+        "min": 3,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 5
+      }
+    ]
+  }
+}

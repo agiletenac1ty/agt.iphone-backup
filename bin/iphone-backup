@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""USB iPhone backup/restore helper for the agt.iphone-backup plugin.
+
+Talks to idevice_id, idevicepair, ideviceinfo, and idevicebackup2.
+Requires the libimobiledevice and usbmuxd packages.
+Passwords are read from BACKUP_PASSWORD only, never from argv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+UDID_RE = re.compile(
+    r"^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{24}|[A-Fa-f0-9]{8}-[A-Fa-f0-9]{16})$"
+)
+PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+MAX_DEVICES = 8
+MAX_BACKUPS = 32
+MAX_NAME = 80
+MAX_LINE = 240
+MAX_STATUS_BYTES = 64 * 1024
+STATUS_TIMEOUT = 8
+PAIR_TIMEOUT = 45
+INFO_TIMEOUT = 8
+ENCRYPT_TIMEOUT = 30
+
+CHILD: subprocess.Popen | None = None
+
+
+def emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def clip(value: object, limit: int) -> str:
+    text = "" if value is None else str(value)
+    text = "".join(ch for ch in text if ch.isprintable() or ch in "\t")
+    return text[:limit]
+
+
+def valid_udid(value: str) -> bool:
+    return bool(UDID_RE.fullmatch(value or ""))
+
+
+def home_dir() -> Path:
+    home = os.environ.get("HOME") or str(Path.home())
+    return Path(home).resolve()
+
+
+def default_backup_dir() -> Path:
+    return home_dir() / "Backups" / "iPhone"
+
+
+def resolve_backup_dir(raw: str | None) -> Path:
+    if not raw:
+        path = default_backup_dir()
+    else:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Backup folder must be an absolute path")
+        path = path.resolve()
+    home = home_dir()
+    try:
+        path.relative_to(home)
+    except ValueError as exc:
+        raise ValueError("Backup folder must stay inside the home directory") from exc
+    if path == home:
+        raise ValueError("Backup folder cannot be the home directory itself")
+    return path
+
+
+REQUIRED_TOOLS = ("idevice_id", "idevicepair", "ideviceinfo", "idevicebackup2")
+USB_PACKAGES = ("libimobiledevice", "usbmuxd")
+ALLOWED_PACKAGES = ("libimobiledevice", "usbmuxd", "xdg-utils")
+
+
+def which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def usbmuxd_present() -> bool:
+    if which("usbmuxd"):
+        return True
+    return Path("/usr/bin/usbmuxd").is_file()
+
+
+def missing_packages() -> list[str]:
+    missing: list[str] = []
+    if not all(which(name) for name in REQUIRED_TOOLS):
+        missing.append("libimobiledevice")
+    if not usbmuxd_present():
+        missing.append("usbmuxd")
+    if not which("xdg-open"):
+        missing.append("xdg-utils")
+    return missing
+
+
+def tools_ok() -> bool:
+    missing = missing_packages()
+    return all(pkg not in missing for pkg in USB_PACKAGES)
+
+
+def install_command(packages: list[str] | None = None) -> str:
+    chosen = [pkg for pkg in (packages if packages is not None else missing_packages()) if pkg in ALLOWED_PACKAGES]
+    if not chosen:
+        return ""
+    return "omarchy pkg add " + " ".join(chosen)
+
+
+def missing_message() -> str:
+    missing = missing_packages()
+    if not missing:
+        return ""
+    command = install_command(missing)
+    return "Missing packages: " + ", ".join(missing) + ". Install with: " + command
+
+
+def run(argv: list[str], timeout: float, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+        env=env,
+        text=True,
+    )
+
+
+def list_udids() -> list[str]:
+    binary = which("idevice_id")
+    if not binary:
+        return []
+    try:
+        proc = run([binary, "-l"], STATUS_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    found: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        udid = line.strip()
+        if valid_udid(udid) and udid not in found:
+            found.append(udid)
+        if len(found) >= MAX_DEVICES:
+            break
+    return found
+
+
+def pair_state(udid: str) -> bool:
+    binary = which("idevicepair")
+    if not binary:
+        return False
+    try:
+        proc = run([binary, "-u", udid, "validate"], STATUS_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    text = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+    return proc.returncode == 0 and "success" in text
+
+
+def device_info(udid: str) -> dict:
+    info = {"name": "iPhone", "product": "", "ios": "", "locked": False}
+    binary = which("ideviceinfo")
+    if not binary:
+        return info
+    keys = {
+        "DeviceName": "name",
+        "ProductType": "product",
+        "ProductVersion": "ios",
+        "PasswordProtected": "locked",
+    }
+    for key, field in keys.items():
+        try:
+            proc = run([binary, "-u", udid, "-k", key], INFO_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        if proc.returncode != 0:
+            if key == "DeviceName":
+                info["locked"] = True
+            continue
+        value = clip((proc.stdout or "").strip(), MAX_NAME)
+        if field == "locked":
+            info["locked"] = value.lower() in {"true", "yes", "1"}
+        elif value:
+            info[field] = value
+    return info
+
+
+def read_plist(path: Path) -> dict:
+    try:
+        with path.open("rb") as handle:
+            data = plistlib.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return {}
+
+
+def folder_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, dirs, files in os.walk(path):
+            dirs[:] = dirs[:64]
+            for name in files[:4000]:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    continue
+            if total > 2**40:
+                break
+    except OSError:
+        return 0
+    return total
+
+
+def plist_date(value: object) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return clip(value, 40)
+
+
+def list_backups(backup_dir: Path) -> list[dict]:
+    if not backup_dir.is_dir():
+        return []
+    backups: list[dict] = []
+    try:
+        entries = sorted(backup_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if len(backups) >= MAX_BACKUPS:
+            break
+        if not entry.is_dir() or not valid_udid(entry.name):
+            continue
+        info = read_plist(entry / "Info.plist")
+        manifest = read_plist(entry / "Manifest.plist")
+        status = read_plist(entry / "Status.plist")
+        snapshot = str(status.get("SnapshotState") or "")
+        complete = snapshot.lower() == "finished" or (entry / "Manifest.plist").is_file()
+        backups.append(
+            {
+                "udid": entry.name,
+                "name": clip(info.get("Device Name") or "iPhone", MAX_NAME),
+                "ios": clip(info.get("Product Version") or "", 20),
+                "lastBackup": plist_date(info.get("Last Backup Date")),
+                "encrypted": bool(manifest.get("IsEncrypted")),
+                "bytes": folder_bytes(entry),
+                "complete": complete,
+            }
+        )
+    return backups
+
+
+def cmd_status(backup_dir: Path) -> int:
+    devices = []
+    for udid in list_udids():
+        paired = pair_state(udid)
+        info = device_info(udid) if paired else {"name": "iPhone", "product": "", "ios": "", "locked": False}
+        devices.append(
+            {
+                "udid": udid,
+                "name": info["name"],
+                "product": info["product"],
+                "ios": info["ios"],
+                "paired": paired,
+                "locked": info["locked"],
+            }
+        )
+    missing = missing_packages()
+    payload = {
+        "ok": True,
+        "toolsOk": tools_ok(),
+        "missingPackages": missing,
+        "installCommand": install_command(missing),
+        "devices": devices,
+        "backups": list_backups(backup_dir),
+        "backupDir": str(backup_dir),
+        "error": missing_message(),
+    }
+    encoded = json.dumps(payload, ensure_ascii=True)
+    if len(encoded) > MAX_STATUS_BYTES:
+        payload["backups"] = payload["backups"][:8]
+        encoded = json.dumps(payload, ensure_ascii=True)
+    sys.stdout.write(encoded + "\n")
+    return 0
+
+
+def cmd_pair(udid: str) -> int:
+    if not valid_udid(udid):
+        emit({"type": "error", "ok": False, "message": "Invalid device id"})
+        return 2
+    if not tools_ok():
+        emit({"type": "error", "ok": False, "message": missing_message()})
+        return 1
+    binary = which("idevicepair")
+    if not binary:
+        emit({"type": "error", "ok": False, "message": "idevicepair is missing"})
+        return 1
+    try:
+        proc = run([binary, "-u", udid, "pair"], PAIR_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        emit({"type": "error", "ok": False, "message": "Pairing timed out. Unlock the iPhone and tap Trust."})
+        return 1
+    text = clip(((proc.stdout or "") + " " + (proc.stderr or "")).strip(), MAX_LINE)
+    if proc.returncode == 0:
+        emit({"type": "done", "ok": True, "message": text or "Paired"})
+        return 0
+    emit({"type": "error", "ok": False, "message": text or "Pairing failed. Unlock the iPhone and tap Trust."})
+    return 1
+
+
+def parse_percent(line: str) -> float | None:
+    match = PERCENT_RE.search(line)
+    if not match:
+        return None
+    try:
+        return max(0.0, min(100.0, float(match.group(1))))
+    except ValueError:
+        return None
+
+
+def iter_chunks(stream):
+    buf = b""
+    while True:
+        chunk = stream.read(256)
+        if not chunk:
+            if buf:
+                yield buf.decode("utf-8", "replace")
+            break
+        buf += chunk
+        while True:
+            n = buf.find(b"\n")
+            r = buf.find(b"\r")
+            cuts = [i for i in (n, r) if i >= 0]
+            if not cuts:
+                if len(buf) > 4096:
+                    yield buf.decode("utf-8", "replace")
+                    buf = b""
+                break
+            idx = min(cuts)
+            yield buf[:idx].decode("utf-8", "replace")
+            buf = buf[idx + 1 :]
+
+
+def stop_child(*_args) -> None:
+    global CHILD
+    proc = CHILD
+    if proc and proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGINT)
+        except OSError:
+            pass
+
+
+def run_backup_tool(argv: list[str], env: dict) -> int:
+    global CHILD
+    binary = which("idevicebackup2")
+    if not binary:
+        emit({"type": "error", "ok": False, "message": "idevicebackup2 is missing"})
+        return 1
+    argv = [binary, *argv]
+    CHILD = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        bufsize=0,
+    )
+    assert CHILD.stdout is not None
+    last_percent = 0.0
+    last_message = ""
+    try:
+        for raw in iter_chunks(CHILD.stdout):
+            line = clip(raw.strip(), MAX_LINE)
+            if not line:
+                continue
+            percent = parse_percent(line)
+            if percent is not None:
+                last_percent = percent
+            last_message = line
+            emit(
+                {
+                    "type": "progress",
+                    "percent": last_percent,
+                    "message": last_message,
+                    "ok": False,
+                }
+            )
+        code = CHILD.wait()
+    finally:
+        CHILD = None
+    if code == 0:
+        emit({"type": "done", "ok": True, "percent": 100, "message": last_message or "Finished"})
+        return 0
+    emit(
+        {
+            "type": "error",
+            "ok": False,
+            "percent": last_percent,
+            "message": last_message or "idevicebackup2 failed",
+        }
+    )
+    return code or 1
+
+
+def job_env() -> dict:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    # Keep the password in the environment of this process and the child only.
+    password = env.get("BACKUP_PASSWORD", "")
+    if password:
+        env["BACKUP_PASSWORD"] = password
+    return env
+
+
+def encryption_already_set(text: str, enabled: bool) -> bool:
+    low = text.lower()
+    if enabled:
+        return "already enabled" in low or "encryption is enabled" in low or "already on" in low
+    return (
+        "already disabled" in low
+        or "already off" in low
+        or "not enabled" in low
+        or "encryption is disabled" in low
+        or "encryption off" in low
+    )
+
+
+def set_encryption(udid: str, enabled: bool, env: dict) -> tuple[bool, str]:
+    binary = which("idevicebackup2")
+    if not binary:
+        return False, "idevicebackup2 is missing"
+    try:
+        proc = run(
+            [binary, "-u", udid, "encryption", "on" if enabled else "off"],
+            ENCRYPT_TIMEOUT,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Changing backup encryption timed out"
+    text = clip(((proc.stdout or "") + " " + (proc.stderr or "")).strip(), MAX_LINE)
+    if proc.returncode == 0 or encryption_already_set(text, enabled):
+        return True, text
+    if not enabled and not env.get("BACKUP_PASSWORD"):
+        return False, "Enter the current backup password to turn encryption off"
+    if enabled and not env.get("BACKUP_PASSWORD"):
+        return False, "Enter a backup password to encrypt the backup"
+    return False, text or "Could not change backup encryption"
+
+
+def cmd_backup(udid: str, backup_dir: Path, full: bool, encrypt: str) -> int:
+    if not valid_udid(udid):
+        emit({"type": "error", "ok": False, "message": "Invalid device id"})
+        return 2
+    if not tools_ok():
+        emit({"type": "error", "ok": False, "message": missing_message()})
+        return 1
+    env = job_env()
+    if encrypt == "on" and not env.get("BACKUP_PASSWORD"):
+        emit({"type": "error", "ok": False, "message": "Enter a backup password to encrypt the backup"})
+        return 2
+    if encrypt in {"on", "off"}:
+        ok, message = set_encryption(udid, encrypt == "on", env)
+        if not ok:
+            emit({"type": "error", "ok": False, "message": message})
+            return 1
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+    argv = ["-u", udid, "backup"]
+    if full:
+        argv.append("--full")
+    argv.append(str(backup_dir))
+    return run_backup_tool(argv, env)
+
+
+def cmd_restore(udid: str, source: str, backup_dir: Path, yes: bool) -> int:
+    if not yes:
+        emit({"type": "error", "ok": False, "message": "Restore needs --yes"})
+        return 2
+    if not tools_ok():
+        emit({"type": "error", "ok": False, "message": missing_message()})
+        return 1
+    if not valid_udid(udid) or not valid_udid(source):
+        emit({"type": "error", "ok": False, "message": "Invalid device id"})
+        return 2
+    source_dir = backup_dir / source
+    if not source_dir.is_dir():
+        emit({"type": "error", "ok": False, "message": "That backup is not on this computer"})
+        return 1
+    argv = ["-u", udid]
+    if source != udid:
+        argv.extend(["-s", source])
+    argv.extend(["restore", "--settings", str(backup_dir)])
+    return run_backup_tool(argv, job_env())
+
+
+def cmd_open_folder(backup_dir: Path) -> int:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    opener = which("xdg-open")
+    if not opener:
+        emit({"type": "error", "ok": False, "message": "xdg-open is missing"})
+        return 1
+    subprocess.Popen([opener, str(backup_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    emit({"type": "done", "ok": True, "message": str(backup_dir)})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="iphone-backup")
+    parser.add_argument("--dir", default="", help="Backup folder")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+
+    pair = sub.add_parser("pair")
+    pair.add_argument("--udid", required=True)
+
+    backup = sub.add_parser("backup")
+    backup.add_argument("--udid", required=True)
+    backup.add_argument("--full", action="store_true")
+    backup.add_argument("--encrypt", choices=["on", "off"], default="")
+
+    restore = sub.add_parser("restore")
+    restore.add_argument("--udid", required=True)
+    restore.add_argument("--source", required=True)
+    restore.add_argument("--yes", action="store_true")
+
+    sub.add_parser("open-folder")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGINT, stop_child)
+    signal.signal(signal.SIGTERM, stop_child)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        backup_dir = resolve_backup_dir(args.dir)
+    except ValueError as exc:
+        if args.cmd == "status":
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "toolsOk": tools_ok(),
+                        "missingPackages": missing_packages(),
+                        "installCommand": install_command(),
+                        "devices": [],
+                        "backups": [],
+                        "backupDir": "",
+                        "error": str(exc),
+                    }
+                )
+                + "\n"
+            )
+            return 2
+        emit({"type": "error", "ok": False, "message": str(exc)})
+        return 2
+
+    if args.cmd == "status":
+        return cmd_status(backup_dir)
+    if args.cmd == "pair":
+        return cmd_pair(args.udid)
+    if args.cmd == "backup":
+        return cmd_backup(args.udid, backup_dir, args.full, args.encrypt)
+    if args.cmd == "restore":
+        return cmd_restore(args.udid, args.source, backup_dir, args.yes)
+    if args.cmd == "open-folder":
+        return cmd_open_folder(backup_dir)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        stop_child()
+        emit({"type": "error", "ok": False, "message": "Cancelled"})
+        sys.exit(130)
