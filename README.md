@@ -37,14 +37,14 @@ Install the packages above first. Then put this repository where Omarchy loads p
 omarchy plugin add https://github.com/agiletenac1ty/agt.iphone-backup.git --enable
 ```
 
-Or copy the repository to `~/.config/omarchy/plugins/agt.iphone-backup` and enable `agt.iphone-backup` on the bar.
+Or copy the repository to `~/.config/omarchy/plugins/io.github.agiletenac1ty.iphone-backup` and enable `io.github.agiletenac1ty.iphone-backup` on the bar.
 
 If the packages are missing, the bar panel says which ones are missing and shows the install command. The panel can also open a terminal to install them.
 
 ## Remove the plugin
 
 ```bash
-omarchy plugin remove agt.iphone-backup
+omarchy plugin remove io.github.agiletenac1ty.iphone-backup
 ```
 
 That removes the plugin. It does not remove `libimobiledevice`, `usbmuxd`, or any backups already written under the backup folder.

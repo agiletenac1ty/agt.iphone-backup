@@ -8,8 +8,8 @@ import "Model.js" as Model
 
 Panel {
   id: root
-  moduleName: "agt.iphone-backup"
-  ipcTarget: "agt.iphone-backup"
+  moduleName: "io.github.agiletenac1ty.iphone-backup"
+  ipcTarget: "io.github.agiletenac1ty.iphone-backup"
   manageIpc: false
 
   property var anchorItem: null

@@ -6,7 +6,7 @@ import "Model.js" as Model
 
 BarWidget {
   id: root
-  moduleName: "agt.iphone-backup"
+  moduleName: "io.github.agiletenac1ty.iphone-backup"
 
   readonly property string helperPath: {
     var url = Qt.resolvedUrl("bin/iphone-backup").toString()
@@ -99,7 +99,7 @@ BarWidget {
   }
 
   ShellIpc {
-    target: "agt.iphone-backup"
+    target: "io.github.agiletenac1ty.iphone-backup"
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }

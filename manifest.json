@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "agt.iphone-backup",
+  "id": "io.github.agiletenac1ty.iphone-backup",
   "name": "iPhone Backup",
   "version": "1.0.0",
   "author": "agt",

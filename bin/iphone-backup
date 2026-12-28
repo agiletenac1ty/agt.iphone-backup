@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""USB iPhone backup/restore helper for the agt.iphone-backup plugin.
+"""USB iPhone backup/restore helper for the io.github.agiletenac1ty.iphone-backup plugin.
 
 Talks to idevice_id, idevicepair, ideviceinfo, and idevicebackup2.
 Requires the libimobiledevice and usbmuxd packages.
