@@ -83,17 +83,45 @@ class HelperTests(unittest.TestCase):
                     mod.privatize_backup_dir(outside)
             finally:
                 os.getuid = original_uid
-            original_chmod = os.chmod
+            original_fchmod = os.fchmod
 
-            def refuse_private(path, mode):
-                original_chmod(path, 0o755)
+            def refuse_private(fd, mode):
+                original_fchmod(fd, 0o755)
 
             try:
-                os.chmod = refuse_private
+                os.fchmod = refuse_private
                 with self.assertRaises(ValueError):
                     mod.privatize_backup_dir(outside)
             finally:
-                os.chmod = original_chmod
+                os.fchmod = original_fchmod
+
+    def test_pinned_backup_dir_survives_a_path_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chosen = Path(tmp) / "chosen"
+            chosen.mkdir()
+            fd = mod.open_backup_dir(chosen, create=False)
+            try:
+                moved = Path(tmp) / "moved"
+                chosen.rename(moved)
+                chosen.mkdir()
+                pinned = Path(mod.pinned_backup_path(fd))
+                (pinned / "marker").write_text("pinned", encoding="utf-8")
+                self.assertTrue((moved / "marker").is_file())
+                self.assertFalse((chosen / "marker").exists())
+                self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o700)
+            finally:
+                os.close(fd)
+
+    def test_backup_dir_rejects_a_symlink_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_parent = Path(tmp) / "real"
+            real_parent.mkdir()
+            target = real_parent / "Backup"
+            target.mkdir()
+            link_parent = Path(tmp) / "link"
+            link_parent.symlink_to(real_parent)
+            with self.assertRaises(ValueError):
+                mod.open_backup_dir(link_parent / "Backup", create=False)
 
     def test_silent_backup_tool_stops_after_stall(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,8 +201,9 @@ class HelperTests(unittest.TestCase):
             mod.set_encryption = fake_set
             seen = {}
 
-            def fake_backup(argv, env):
+            def fake_backup(argv, env, pass_fds=()):
                 seen["argv"] = list(argv)
+                seen["pass_fds"] = tuple(pass_fds)
                 return 0
 
             mod.run_backup_tool = fake_backup
@@ -185,6 +214,8 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(called["steps"], ["list", "list", "validate"])
             self.assertEqual(seen["argv"][:3], ["-u", "00008130-00110D983CF3803A", "backup"])
             self.assertIn("--full", seen["argv"])
+            self.assertTrue(seen["argv"][-1].startswith("/proc/self/fd/"))
+            self.assertEqual(len(seen["pass_fds"]), 1)
         finally:
             mod.backup_will_encrypt = original
             mod.device_locked = original_locked

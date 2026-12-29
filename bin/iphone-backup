@@ -16,6 +16,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -104,22 +105,61 @@ def resolve_backup_dir(raw: str | None) -> Path:
     return path
 
 
-def privatize_backup_dir(path: Path) -> None:
-    if path.is_symlink() or not path.is_dir():
+DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def pinned_backup_path(fd: int) -> str:
+    return f"/proc/self/fd/{fd}"
+
+
+def privatize_backup_fd(fd: int) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode):
         raise ValueError("Backup folder must be a directory")
-    if path.stat().st_uid != os.getuid():
+    if info.st_uid != os.getuid():
         raise ValueError("Backup folder must be owned by the current user")
-    os.chmod(path, 0o700)
-    info = path.stat()
+    os.fchmod(fd, 0o700)
+    info = os.fstat(fd)
     if info.st_uid != os.getuid() or (info.st_mode & 0o077):
         raise ValueError("Backup folder must be private to the current user")
 
 
+def open_backup_dir(path: Path, create: bool) -> int:
+    if not path.is_absolute():
+        raise ValueError("Backup folder must be an absolute path")
+    parts = path.parts[1:]
+    if not parts:
+        raise ValueError("Backup folder cannot be the filesystem root")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            try:
+                next_fd = os.open(part, DIR_OPEN_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise ValueError("Backup folder must be a directory") from None
+                os.mkdir(part, 0o700, dir_fd=fd)
+                next_fd = os.open(part, DIR_OPEN_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError("Backup folder cannot be a symlink") from exc
+            os.close(fd)
+            fd = next_fd
+        privatize_backup_fd(fd)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def privatize_backup_dir(path: Path) -> None:
+    fd = open_backup_dir(path, create=False)
+    os.close(fd)
+
+
 def prepare_backup_dir(path: Path) -> None:
-    if path.is_symlink():
-        raise ValueError("Backup folder cannot be a symlink")
-    path.mkdir(parents=True, exist_ok=True)
-    privatize_backup_dir(path)
+    fd = open_backup_dir(path, create=True)
+    os.close(fd)
 
 
 REQUIRED_TOOLS = ("idevice_id", "idevicepair", "ideviceinfo", "idevicebackup2")
@@ -489,7 +529,7 @@ def stall_limit(message: str) -> float:
     return STALL_TIMEOUT
 
 
-def run_backup_tool(argv: list[str], env: dict) -> int:
+def run_backup_tool(argv: list[str], env: dict, pass_fds: tuple[int, ...] = ()) -> int:
     global CHILD
     binary = which("idevicebackup2")
     if not binary:
@@ -508,6 +548,7 @@ def run_backup_tool(argv: list[str], env: dict) -> int:
         env=env,
         bufsize=0,
         start_new_session=True,
+        pass_fds=pass_fds,
     )
     assert CHILD.stdout is not None
     last_percent = 0.0
@@ -692,7 +733,7 @@ def cmd_backup(udid: str, backup_dir: Path, full: bool, encrypt: str) -> int:
                 emit({"type": "error", "ok": False, "message": message})
                 return 1
     try:
-        prepare_backup_dir(backup_dir)
+        backup_fd = open_backup_dir(backup_dir, create=True)
     except (OSError, ValueError) as exc:
         emit({"type": "error", "ok": False, "message": str(exc)})
         return 1
@@ -700,8 +741,11 @@ def cmd_backup(udid: str, backup_dir: Path, full: bool, encrypt: str) -> int:
     argv = ["-u", udid, "backup"]
     if full or encrypt != "on":
         argv.append("--full")
-    argv.append(str(backup_dir))
-    return run_backup_tool(argv, env)
+    argv.append(pinned_backup_path(backup_fd))
+    try:
+        return run_backup_tool(argv, env, pass_fds=(backup_fd,))
+    finally:
+        os.close(backup_fd)
 
 
 def cmd_restore(udid: str, source: str, backup_dir: Path, yes: bool) -> int:
@@ -715,19 +759,24 @@ def cmd_restore(udid: str, source: str, backup_dir: Path, yes: bool) -> int:
         emit({"type": "error", "ok": False, "message": "Invalid device id"})
         return 2
     try:
-        privatize_backup_dir(backup_dir)
+        backup_fd = open_backup_dir(backup_dir, create=False)
     except (OSError, ValueError) as exc:
         emit({"type": "error", "ok": False, "message": str(exc)})
         return 1
-    source_dir = backup_dir / source
+    pinned = Path(pinned_backup_path(backup_fd))
+    source_dir = pinned / source
     if not source_dir.is_dir():
+        os.close(backup_fd)
         emit({"type": "error", "ok": False, "message": "That backup is not on this computer"})
         return 1
     argv = ["-u", udid]
     if source != udid:
         argv.extend(["-s", source])
-    argv.extend(["restore", "--settings", str(backup_dir)])
-    return run_backup_tool(argv, job_env())
+    argv.extend(["restore", "--settings", pinned_backup_path(backup_fd)])
+    try:
+        return run_backup_tool(argv, job_env(), pass_fds=(backup_fd,))
+    finally:
+        os.close(backup_fd)
 
 
 def cmd_open_folder(backup_dir: Path) -> int:
