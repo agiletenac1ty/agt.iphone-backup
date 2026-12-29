@@ -2,9 +2,11 @@
 import json
 import os
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +52,52 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(outside, Path(tmp).resolve())
             quoted = mod.resolve_backup_dir('"' + tmp + '"')
             self.assertEqual(quoted, Path(tmp).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "real"
+            target.mkdir()
+            link = Path(tmp) / "linked"
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                mod.resolve_backup_dir(str(link))
+
+    def test_prepare_backup_dir_privacy(self):
+        with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
+            created = Path(tmp) / "new-backups"
+            mod.prepare_backup_dir(created)
+            self.assertEqual(stat.S_IMODE(created.stat().st_mode), 0o700)
+            existing = Path(tmp) / "existing"
+            existing.mkdir()
+            os.chmod(existing, 0o755)
+            mod.prepare_backup_dir(existing)
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o700)
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "chosen"
+            outside.mkdir()
+            os.chmod(outside, 0o755)
+            mod.prepare_backup_dir(outside)
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o755)
+
+    def test_silent_backup_tool_stops_after_stall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "idevicebackup2"
+            fake.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            fake.chmod(0o755)
+            original_path = os.environ.get("PATH", "")
+            original_stall = mod.STALL_TIMEOUT
+            original_grace = mod.STOP_GRACE
+            try:
+                os.environ["PATH"] = tmp + os.pathsep + original_path
+                mod.STALL_TIMEOUT = 1
+                mod.STOP_GRACE = 1
+                started = time.monotonic()
+                code = mod.run_backup_tool(["backup", tmp], os.environ.copy())
+                elapsed = time.monotonic() - started
+            finally:
+                os.environ["PATH"] = original_path
+                mod.STALL_TIMEOUT = original_stall
+                mod.STOP_GRACE = original_grace
+            self.assertNotEqual(code, 0)
+            self.assertLess(elapsed, 10)
 
     def test_percent_parse(self):
         self.assertEqual(mod.parse_percent("[====      ]  42% Finished"), 42.0)
@@ -228,6 +276,21 @@ class HelperTests(unittest.TestCase):
             mod.pair_state = original_pair
             if original_env is not None:
                 os.environ["BACKUP_PASSWORD"] = original_env
+
+    def test_open_folder_creates_a_private_directory(self):
+        original_which = mod.which
+        original_popen = mod.subprocess.Popen
+        try:
+            mod.which = lambda name: "/usr/bin/xdg-open" if name == "xdg-open" else original_which(name)
+            mod.subprocess.Popen = lambda *args, **kwargs: None
+            with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
+                folder = Path(tmp) / "opened"
+                code = mod.cmd_open_folder(folder)
+                self.assertEqual(code, 0)
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        finally:
+            mod.which = original_which
+            mod.subprocess.Popen = original_popen
 
 
 if __name__ == "__main__":

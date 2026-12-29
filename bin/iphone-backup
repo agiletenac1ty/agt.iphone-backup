@@ -12,11 +12,13 @@ import argparse
 import json
 import os
 import plistlib
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +37,9 @@ STATUS_TIMEOUT = 8
 PAIR_TIMEOUT = 45
 INFO_TIMEOUT = 8
 ENCRYPT_TIMEOUT = 30
+STALL_TIMEOUT = 300
+PASSCODE_STALL_TIMEOUT = 600
+STOP_GRACE = 3
 
 CHILD: subprocess.Popen | None = None
 
@@ -75,14 +80,20 @@ def normalize_backup_dir(raw: str) -> str:
     return text
 
 
-def resolve_backup_dir(raw: str | None) -> Path:
+def requested_backup_dir(raw: str | None) -> Path:
     if not raw:
-        path = default_backup_dir()
-    else:
-        path = Path(normalize_backup_dir(raw)).expanduser()
-        if not path.is_absolute():
-            raise ValueError("Backup folder must be an absolute path")
-        path = path.resolve()
+        return default_backup_dir()
+    path = Path(normalize_backup_dir(raw)).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Backup folder must be an absolute path")
+    return path
+
+
+def resolve_backup_dir(raw: str | None) -> Path:
+    requested = requested_backup_dir(raw)
+    if requested.is_symlink():
+        raise ValueError("Backup folder cannot be a symlink")
+    path = requested.resolve()
     if path == Path("/"):
         raise ValueError("Backup folder cannot be the filesystem root")
     if path == home_dir():
@@ -90,6 +101,28 @@ def resolve_backup_dir(raw: str | None) -> Path:
     if path.exists() and not path.is_dir():
         raise ValueError("Backup folder must be a directory")
     return path
+
+
+def inside_home(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(home_dir())
+        return True
+    except ValueError:
+        return False
+
+
+def prepare_backup_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError("Backup folder cannot be a symlink")
+    created = not path.exists()
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("Backup folder must be a directory")
+    # New folders stay private. An existing folder inside the home directory
+    # is tightened to 0700. A folder the user already chose outside home,
+    # such as an iTunes backup directory, keeps its current permissions.
+    if created or (inside_home(path) and path.stat().st_uid == os.getuid()):
+        os.chmod(path, 0o700)
 
 
 REQUIRED_TOOLS = ("idevice_id", "idevicepair", "ideviceinfo", "idevicebackup2")
@@ -416,14 +449,47 @@ def iter_chunks(stream):
             buf = buf[idx + 1 :]
 
 
-def stop_child(*_args) -> None:
-    global CHILD
+def signal_child(sig: int) -> None:
     proc = CHILD
+    if not proc:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+
+
+def stop_child(*_args) -> None:
+    signal_child(signal.SIGINT)
+
+
+def stop_child_hard() -> None:
+    proc = CHILD
+    signal_child(signal.SIGINT)
     if proc and proc.poll() is None:
         try:
-            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            signal_child(signal.SIGKILL)
+            try:
+                proc.wait(timeout=STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                pass
+    if proc and proc.stdout:
+        try:
+            proc.stdout.close()
         except OSError:
             pass
+
+
+def stall_limit(message: str) -> float:
+    if "passcode" in message.lower():
+        return PASSCODE_STALL_TIMEOUT
+    return STALL_TIMEOUT
 
 
 def run_backup_tool(argv: list[str], env: dict) -> int:
@@ -444,12 +510,36 @@ def run_backup_tool(argv: list[str], env: dict) -> int:
         stderr=subprocess.STDOUT,
         env=env,
         bufsize=0,
+        start_new_session=True,
     )
     assert CHILD.stdout is not None
     last_percent = 0.0
     last_message = ""
+    stalled = False
+    chunks: queue.Queue[str | None] = queue.Queue()
+
+    def read_output() -> None:
+        try:
+            for raw in iter_chunks(CHILD.stdout):
+                chunks.put(raw)
+        finally:
+            chunks.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    last_activity = time.monotonic()
     try:
-        for raw in iter_chunks(CHILD.stdout):
+        while True:
+            try:
+                raw = chunks.get(timeout=1.0)
+            except queue.Empty:
+                if not stalled and time.monotonic() - last_activity >= stall_limit(last_message):
+                    stalled = True
+                    stop_child_hard()
+                continue
+            if raw is None:
+                break
+            last_activity = time.monotonic()
             line = clip(strip_ansi(raw).strip(), MAX_LINE)
             if not line:
                 continue
@@ -469,7 +559,23 @@ def run_backup_tool(argv: list[str], env: dict) -> int:
             )
         code = CHILD.wait()
     finally:
+        if CHILD and CHILD.stdout:
+            try:
+                CHILD.stdout.close()
+            except OSError:
+                pass
+        reader.join(timeout=STOP_GRACE)
         CHILD = None
+    if stalled:
+        emit(
+            {
+                "type": "error",
+                "ok": False,
+                "percent": last_percent,
+                "message": "The iPhone stopped responding. The backup or restore was stopped.",
+            }
+        )
+        return 1
     if code == 0:
         emit({"type": "done", "ok": True, "percent": 100, "message": last_message or "Finished"})
         return 0
@@ -588,10 +694,11 @@ def cmd_backup(udid: str, backup_dir: Path, full: bool, encrypt: str) -> int:
             if not ok:
                 emit({"type": "error", "ok": False, "message": message})
                 return 1
-    created = not backup_dir.exists()
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    if created:
-        os.chmod(backup_dir, 0o700)
+    try:
+        prepare_backup_dir(backup_dir)
+    except (OSError, ValueError) as exc:
+        emit({"type": "error", "ok": False, "message": str(exc)})
+        return 1
     emit({"type": "progress", "percent": 0, "message": "Starting backup", "ok": False})
     argv = ["-u", udid, "backup"]
     if full or encrypt != "on":
@@ -622,7 +729,11 @@ def cmd_restore(udid: str, source: str, backup_dir: Path, yes: bool) -> int:
 
 
 def cmd_open_folder(backup_dir: Path) -> int:
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        prepare_backup_dir(backup_dir)
+    except (OSError, ValueError) as exc:
+        emit({"type": "error", "ok": False, "message": str(exc)})
+        return 1
     opener = which("xdg-open")
     if not opener:
         emit({"type": "error", "ok": False, "message": "xdg-open is missing"})

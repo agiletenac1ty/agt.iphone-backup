@@ -68,7 +68,7 @@ idevicebackup2 backup --full ~/Backups/iPhone
 
 The second `idevice_id -l` is what prompts Trust on the iPhone. `idevicepair validate` confirms the pairing. `idevicebackup2 backup --full` writes an unencrypted backup. The panel does not run `idevicebackup2 encryption off` for that path. The panel uses the folder chosen in the UI in place of that example path. While the backup runs, the panel and the bar show the percent done.
 
-The default backup folder is `~/Backups/iPhone`. Paste or type another absolute folder, including a path outside the home directory. Restore replaces data on the phone and restarts it.
+The default backup folder is `~/Backups/iPhone`. Paste or type another absolute folder, including a path outside the home directory. A folder this plugin creates is private to your user. An existing folder inside the home directory is made private the same way. A folder you already chose outside the home directory keeps its current permissions. A symlink cannot be used as the backup folder. If the iPhone produces no backup or restore output for 5 minutes, or 10 minutes while it waits for the passcode, the job stops. Restore replaces data on the phone and restarts it.
 
 ## License
 
