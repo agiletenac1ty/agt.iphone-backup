@@ -70,6 +70,7 @@ Item {
     if (helperPath === "" || statusProcess.running || jobRunning) return
     statusProcess.command = helperArgs(["status"])
     statusProcess.running = true
+    statusWatch.restart()
   }
 
   function applyStatus(text) {
@@ -94,7 +95,7 @@ Item {
     if (jobRunning || helperPath === "") return
     lastError = ""
     jobKind = kind
-    jobMessage = ""
+    jobMessage = kind === "backup" ? "Starting backup" : ""
     jobPercent = 0
     jobRunning = true
     var env = { LC_ALL: "C" }
@@ -194,6 +195,14 @@ Item {
     onRunningChanged: if (running) ticks = 0
   }
 
+  Timer {
+    id: statusWatch
+    interval: 12000
+    onTriggered: {
+      if (statusProcess.running) statusProcess.signal(15)
+    }
+  }
+
   Process {
     id: statusProcess
     running: false
@@ -202,6 +211,7 @@ Item {
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     stderr: StdioCollector { id: statusErr; waitForEnd: true }
     onExited: function(exitCode) {
+      statusWatch.stop()
       var text = String(statusOut.text || "")
       if (text.length > 65536) text = text.slice(0, 65536)
       if (exitCode === 0 || text !== "") root.applyStatus(text)

@@ -57,7 +57,18 @@ That removes the plugin. It does not remove `libimobiledevice`, `usbmuxd`, or an
 4. Choose the backup folder and whether the backup is encrypted.
 5. Back up, or pick a saved backup and restore it.
 
-The default backup folder is `~/Backups/iPhone`. Restore replaces data on the phone and restarts it.
+An unencrypted backup follows this command sequence:
+
+```bash
+idevice_id -l
+idevice_id -l
+idevicepair validate
+idevicebackup2 backup --full ~/Backups/iPhone
+```
+
+The second `idevice_id -l` is what prompts Trust on the iPhone. `idevicepair validate` confirms the pairing. `idevicebackup2 backup --full` writes an unencrypted backup. The panel does not run `idevicebackup2 encryption off` for that path. The panel uses the folder chosen in the UI in place of that example path. While the backup runs, the panel and the bar show the percent done.
+
+The default backup folder is `~/Backups/iPhone`. Paste or type another absolute folder, including a path outside the home directory. Restore replaces data on the phone and restarts it.
 
 ## License
 

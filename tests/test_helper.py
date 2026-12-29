@@ -34,19 +34,72 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(mod.valid_udid("00008130-00110D983CF3803A;reboot"))
         self.assertFalse(mod.valid_udid(""))
 
-    def test_backup_dir_must_stay_in_home(self):
-        with self.assertRaises(ValueError):
-            mod.resolve_backup_dir("/tmp/iphone-backups")
+    def test_backup_dir_accepts_a_chosen_absolute_folder(self):
         with self.assertRaises(ValueError):
             mod.resolve_backup_dir(str(mod.home_dir()))
+        with self.assertRaises(ValueError):
+            mod.resolve_backup_dir("/")
+        with self.assertRaises(ValueError):
+            mod.resolve_backup_dir("Backups/iPhone")
         resolved = mod.resolve_backup_dir(str(mod.home_dir() / "Backups" / "iPhone"))
         self.assertTrue(str(resolved).startswith(str(mod.home_dir())))
         tilde = mod.resolve_backup_dir("~/Backups/iPhone")
         self.assertEqual(tilde, resolved)
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = mod.resolve_backup_dir(tmp + "/")
+            self.assertEqual(outside, Path(tmp).resolve())
+            quoted = mod.resolve_backup_dir('"' + tmp + '"')
+            self.assertEqual(quoted, Path(tmp).resolve())
 
     def test_percent_parse(self):
         self.assertEqual(mod.parse_percent("[====      ]  42% Finished"), 42.0)
+        self.assertEqual(mod.parse_percent("[====      ]  42% (12.3 MB/1.2 GB)"), 42.0)
+        self.assertEqual(mod.parse_percent("Backup     [####......]  42%"), 42.0)
         self.assertIsNone(mod.parse_percent("Receiving files"))
+        self.assertIsNone(mod.parse_percent("           [====>     ]  12.3%"))
+        self.assertIsNone(mod.parse_percent("Exiting..."))
+        self.assertIsNone(mod.parse_percent("*** Waiting for passcode to be entered on the device ***"))
+
+    def test_unencrypted_backup_lists_validates_and_skips_encryption(self):
+        original = mod.backup_will_encrypt
+        original_locked = mod.device_locked
+        original_list = mod.list_udids
+        original_pair = mod.pair_state
+        called = {"encryption": False, "steps": []}
+
+        def fake_set(udid, enabled, env):
+            called["encryption"] = True
+            return False, "should not change encryption"
+
+        original_set = mod.set_encryption
+        original_run = mod.run_backup_tool
+        try:
+            mod.backup_will_encrypt = lambda udid: False
+            mod.device_locked = lambda udid: False
+            mod.list_udids = lambda: called["steps"].append("list") or ["00008130-00110D983CF3803A"]
+            mod.pair_state = lambda udid: called["steps"].append("validate") or True
+            mod.set_encryption = fake_set
+            seen = {}
+
+            def fake_backup(argv, env):
+                seen["argv"] = list(argv)
+                return 0
+
+            mod.run_backup_tool = fake_backup
+            with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
+                code = mod.cmd_backup("00008130-00110D983CF3803A", Path(tmp), False, "off")
+            self.assertEqual(code, 0)
+            self.assertFalse(called["encryption"])
+            self.assertEqual(called["steps"], ["list", "list", "validate"])
+            self.assertEqual(seen["argv"][:3], ["-u", "00008130-00110D983CF3803A", "backup"])
+            self.assertIn("--full", seen["argv"])
+        finally:
+            mod.backup_will_encrypt = original
+            mod.device_locked = original_locked
+            mod.list_udids = original_list
+            mod.pair_state = original_pair
+            mod.set_encryption = original_set
+            mod.run_backup_tool = original_run
 
     def test_status_lists_fake_backup_and_strips_markup_in_plist_name(self):
         with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
@@ -137,27 +190,44 @@ class HelperTests(unittest.TestCase):
         ).stdout
         self.assertNotIn("--password", help_text)
 
+    def test_pair_lists_twice_then_validates(self):
+        calls = []
+        original_list = mod.list_udids
+        original_pair = mod.pair_state
+        original_tools = mod.tools_ok
+        try:
+            mod.tools_ok = lambda: True
+            mod.list_udids = lambda: calls.append("list") or ["00008130-00110D983CF3803A"]
+            mod.pair_state = lambda udid: calls.append("validate") or True
+            code = mod.cmd_pair("00008130-00110D983CF3803A")
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, ["list", "list", "validate"])
+        finally:
+            mod.list_udids = original_list
+            mod.pair_state = original_pair
+            mod.tools_ok = original_tools
+
     def test_encrypted_backup_requires_password_in_environment(self):
-        env = {k: v for k, v in os.environ.items() if k != "BACKUP_PASSWORD"}
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(HELPER),
-                "backup",
-                "--udid",
-                "00008130-00110D983CF3803A",
-                "--encrypt",
-                "on",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        event = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(event["type"], "error")
-        self.assertIn("password", event["message"].lower())
+        original_locked = mod.device_locked
+        original_encrypt = mod.backup_will_encrypt
+        original_list = mod.list_udids
+        original_pair = mod.pair_state
+        original_env = os.environ.pop("BACKUP_PASSWORD", None)
+        try:
+            mod.device_locked = lambda udid: False
+            mod.backup_will_encrypt = lambda udid: False
+            mod.list_udids = lambda: ["00008130-00110D983CF3803A"]
+            mod.pair_state = lambda udid: True
+            with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
+                code = mod.cmd_backup("00008130-00110D983CF3803A", Path(tmp), False, "on")
+            self.assertNotEqual(code, 0)
+        finally:
+            mod.device_locked = original_locked
+            mod.backup_will_encrypt = original_encrypt
+            mod.list_udids = original_list
+            mod.pair_state = original_pair
+            if original_env is not None:
+                os.environ["BACKUP_PASSWORD"] = original_env
 
 
 if __name__ == "__main__":

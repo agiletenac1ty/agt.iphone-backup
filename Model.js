@@ -24,12 +24,37 @@ function validUdid(value) {
   return UDID_RE.test(String(value || ""))
 }
 
-function validBackupDir(value) {
+function normalizeBackupDir(value) {
   var path = stripControls(value).trim()
+  if (path.length >= 2) {
+    var quote = path.charAt(0)
+    if ((quote === '"' || quote === "'") && path.charAt(path.length - 1) === quote)
+      path = path.slice(1, -1).trim()
+  }
+  if (path.indexOf("file://") === 0) {
+    path = path.slice(7)
+    if (path.indexOf("localhost/") === 0) path = path.slice(9)
+    try {
+      path = decodeURIComponent(path)
+    } catch (e) {}
+    path = stripControls(path).trim()
+  }
+  while (path.length > 1 && path.charAt(path.length - 1) === "/")
+    path = path.slice(0, -1)
+  return path
+}
+
+function validBackupDir(value) {
+  var path = normalizeBackupDir(value)
   if (path === "" || path.length > 240) return false
   if (path.indexOf("\0") !== -1) return false
-  if (path.indexOf("..") !== -1) return false
-  if (path === "~" || path.indexOf("~/") === 0) return path !== "~"
+  var parts = path.split("/")
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i] === "..") return false
+  }
+  if (path === "~") return false
+  if (path.indexOf("~/") === 0) return path.length > 2
+  if (path === "/") return false
   return path.charAt(0) === "/"
 }
 
@@ -102,7 +127,8 @@ function parseStatus(text) {
       product: clip(stripControls(d.product), 40),
       ios: clip(stripControls(d.ios), 20),
       paired: d.paired === true,
-      locked: d.locked === true
+      locked: d.locked === true,
+      willEncrypt: d.willEncrypt === true
     })
   }
 
@@ -169,6 +195,20 @@ function backupForUdid(backups, udid) {
     if (String(backups[i].udid) === String(udid)) return backups[i]
   }
   return null
+}
+
+function sortBackupsForDevice(backups, udid) {
+  var list = []
+  if (!backups) return list
+  var current = []
+  var others = []
+  var wanted = String(udid || "")
+  for (var i = 0; i < backups.length; i++) {
+    var item = backups[i]
+    if (wanted !== "" && String(item.udid) === wanted) current.push(item)
+    else others.push(item)
+  }
+  return current.concat(others)
 }
 
 function formatWhen(iso) {

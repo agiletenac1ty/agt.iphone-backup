@@ -26,7 +26,8 @@ BarWidget {
   readonly property string barTooltip: {
     if (backup.statusReady && backup.missingPackages && backup.missingPackages.length > 0)
       return strings.t("tooltip.deps")
-    if (backup.jobRunning) return Model.neutralizeMarkup(strings.t("tooltip.busy").arg(backup.jobKind || "backup"))
+    if (backup.jobRunning)
+      return Model.neutralizeMarkup(strings.t("tooltip.busyPercent").arg(backup.jobKind || "backup").arg(Math.round(backup.jobPercent)))
     if (backup.connected && !backup.paired) return strings.t("tooltip.unpaired")
     if (backup.connected) return Model.neutralizeMarkup(strings.t("tooltip.connected").arg(backup.device.name))
     return strings.t("tooltip.idle")

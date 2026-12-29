@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -18,7 +19,7 @@ Panel {
   property var strings: null
   readonly property var barIdentity: hostWidget || root
 
-  property bool fullBackup: false
+  property bool fullBackup: true
   property bool encryptBackup: false
   property bool restoreArmed: false
   property string passwordDraft: ""
@@ -32,9 +33,11 @@ Panel {
     return chosen ? chosen.encrypted === true : false
   }
   readonly property bool currentBackupEncrypted: backup && backup.currentBackup ? backup.currentBackup.encrypted === true : false
+  readonly property bool deviceWillEncrypt: device && device.willEncrypt === true
   readonly property bool passwordVisible: encryptBackup || selectedBackupEncrypted || currentBackupEncrypted
   readonly property string resolvedBackupDir: backup ? String(backup.backupDir || "") : ""
   readonly property bool depsMissing: backup && backup.statusReady && backup.missingPackages && backup.missingPackages.length > 0
+  readonly property var orderedBackups: Model.sortBackupsForDevice(backup ? backup.backups : [], device ? device.udid : "")
 
   onResolvedBackupDirChanged: syncFolderField()
 
@@ -71,15 +74,35 @@ Panel {
     if (backup) backup.settings = hostWidget ? hostWidget.settings : backup.settings
   }
 
+  function pasteFolder() {
+    var pasted = ""
+    try {
+      pasted = String(Quickshell.clipboardText || "")
+    } catch (e) {
+      pasted = ""
+    }
+    var next = Model.normalizeBackupDir(pasted)
+    if (next === "") return
+    pathEditing = true
+    pathDraft = next
+    var field = folderField()
+    if (field) {
+      field.text = next
+      field.cursorPosition = next.length
+    }
+  }
+
   function commitFolder() {
     pathEditing = false
-    var next = String(pathDraft || "").trim()
+    var next = Model.normalizeBackupDir(pathDraft)
     if (next === "") next = "~/Backups/iPhone"
     if (!Model.validBackupDir(next)) {
       if (backup) backup.lastError = t("folder.invalid")
-      syncFolderField()
       return
     }
+    pathDraft = next
+    var field = folderField()
+    if (field && field.text !== next) field.text = next
     persist({ backupDir: next === "~/Backups/iPhone" ? "" : next })
     if (backup) backup.refresh()
   }
@@ -93,6 +116,7 @@ Panel {
     root.controller.show()
     restoreArmed = false
     encryptBackup = backup ? backup.setting("encryptBackup", false) === true : false
+    fullBackup = true
     pathEditing = false
     syncFolderField()
     Qt.callLater(root.syncFolderField)
@@ -123,7 +147,7 @@ Panel {
     if (backup.jobRunning) {
       if (backup.jobKind === "restore") return t("panel.subtitle.restore")
       if (backup.jobKind === "pair") return t("panel.subtitle.pair")
-      return t("panel.subtitle.backup")
+      return t("panel.subtitle.backupPercent").arg(Commons.I18n.formatNumber(Math.round(backup.jobPercent)))
     }
     if (!backup.connected) return t("panel.subtitle.idle")
     if (!backup.paired) return t("panel.subtitle.unpaired")
@@ -135,6 +159,15 @@ Panel {
     if (!device) return t("hero.none")
     if (!device.paired) return t("hero.unpaired")
     return Model.neutralizeMarkup(device.name)
+  }
+
+  function startBackup() {
+    if (!backup) return
+    if (root.encryptBackup && String(root.passwordDraft || "") === "") {
+      backup.lastError = t("password.placeholder")
+      return
+    }
+    backup.backup(root.encryptBackup ? root.fullBackup : true, root.encryptBackup ? root.passwordDraft : "", root.encryptBackup)
   }
 
   function startRestore() {
@@ -186,12 +219,22 @@ Panel {
         if (!backup) return
         if (backup.jobRunning) backup.cancelJob()
         else if (backup.connected && !backup.paired) backup.pair()
-        else if (backup.connected && backup.paired) backup.backup(root.fullBackup, root.passwordDraft, root.encryptBackup)
+        else if (backup.connected && backup.paired) root.startBackup()
       }
+
+      Flickable {
+        id: panelScroll
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        flickableDirection: Flickable.VerticalFlick
 
       Column {
         id: column
-        width: parent.width
+        width: panelScroll.width
         spacing: Style.space(12)
 
         Item {
@@ -222,8 +265,8 @@ Panel {
             PlainText {
               width: parent.width
               text: root.subtitle()
-              dim: true
-              foreground: root.foreground
+              dim: !(backup && backup.jobRunning)
+              foreground: backup && backup.jobRunning ? Commons.Color.accent : root.foreground
             }
             PlainText {
               width: parent.width
@@ -237,6 +280,49 @@ Panel {
         }
 
         PanelSeparator { foreground: root.foreground }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: backup && backup.jobRunning
+
+          PanelSectionHeader {
+            text: t("section.progress")
+            foreground: root.foreground
+          }
+          Rectangle {
+            width: parent.width
+            height: Style.space(8)
+            radius: Style.space(4)
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+            Rectangle {
+              height: parent.height
+              width: parent.width * Math.max(0.02, Math.min(1, (backup ? backup.jobPercent : 0) / 100))
+              radius: parent.radius
+              color: Commons.Color.accent
+            }
+          }
+          PlainText {
+            width: parent.width
+            text: backup ? (Commons.I18n.formatNumber(Math.round(backup.jobPercent)) + "%") : ""
+            pixelSize: Style.font.subtitle
+            bold: true
+            foreground: Commons.Color.accent
+          }
+          PlainText {
+            width: parent.width
+            pixelSize: Style.font.caption
+            foreground: Commons.Color.accent
+            text: backup ? Model.neutralizeMarkup(backup.jobMessage || t("status.working")) : ""
+          }
+          PlainText {
+            width: parent.width
+            dim: true
+            pixelSize: Style.font.caption
+            foreground: root.foreground
+            text: t("hint.unlock")
+          }
+        }
 
         Column {
           width: parent.width
@@ -292,9 +378,19 @@ Panel {
           width: parent.width
           placeholderText: t("folder.placeholder")
           enabled: !root.jobRunning
+          selectByMouse: true
           Component.onCompleted: text = root.pathDraft !== "" ? root.pathDraft : root.defaultFolder()
           onTextChanged: root.pathDraft = text
-          onActiveFocusChanged: root.pathEditing = activeFocus
+          onActiveFocusChanged: {
+            root.pathEditing = activeFocus
+            if (activeFocus) selectAll()
+          }
+          Keys.onPressed: function(event) {
+            if (event.matches(StandardKey.Paste) || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+              root.pasteFolder()
+              event.accepted = true
+            }
+          }
           onAccepted: root.commitFolder()
           onEditingFinished: root.commitFolder()
         }
@@ -326,10 +422,11 @@ Panel {
           visible: backup && backup.backups.length > 0
 
           Repeater {
-            model: backup ? backup.backups : []
+            model: root.orderedBackups
 
             BorderSurface {
               required property var modelData
+              readonly property bool otherDevice: device && String(modelData.udid) !== String(device.udid)
               width: parent.width
               implicitHeight: backupRow.implicitHeight + Style.space(16)
               radius: Style.cornerRadius
@@ -353,14 +450,14 @@ Panel {
                 PlainText {
                   width: parent.width
                   text: Model.neutralizeMarkup(modelData.name)
-                  bold: true
-                  foreground: root.foreground
+                  bold: !otherDevice
+                  foreground: otherDevice ? Commons.Color.muted : root.foreground
                 }
                 PlainText {
                   width: parent.width
-                  dim: true
+                  dim: !otherDevice
                   pixelSize: Style.font.caption
-                  foreground: root.foreground
+                  foreground: otherDevice ? Commons.Color.muted : root.foreground
                   wrapMode: Text.NoWrap
                   elide: Text.ElideRight
                   text: {
@@ -424,48 +521,6 @@ Panel {
           onClicked: root.fullBackup = !root.fullBackup
         }
 
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-          visible: backup && backup.jobRunning
-
-          PanelSectionHeader {
-            text: t("section.progress")
-            foreground: root.foreground
-          }
-          Rectangle {
-            width: parent.width
-            height: Style.space(8)
-            radius: Style.space(4)
-            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
-            Rectangle {
-              height: parent.height
-              width: parent.width * Math.max(0.02, Math.min(1, (backup ? backup.jobPercent : 0) / 100))
-              radius: parent.radius
-              color: Commons.Color.accent
-            }
-          }
-          PlainText {
-            width: parent.width
-            text: backup ? (Commons.I18n.formatNumber(Math.round(backup.jobPercent)) + "%") : ""
-            foreground: root.foreground
-          }
-          PlainText {
-            width: parent.width
-            dim: true
-            pixelSize: Style.font.caption
-            foreground: root.foreground
-            text: backup ? Model.neutralizeMarkup(backup.jobMessage) : ""
-          }
-          PlainText {
-            width: parent.width
-            dim: true
-            pixelSize: Style.font.caption
-            foreground: root.foreground
-            text: t("hint.unlock")
-          }
-        }
-
         PlainText {
           visible: backup && backup.lastError !== "" && !backup.jobRunning
           width: parent.width
@@ -500,7 +555,7 @@ Panel {
             visible: backup && backup.paired && !backup.jobRunning
             text: t("action.backup")
             foreground: root.foreground
-            onClicked: backup.backup(root.fullBackup, root.passwordDraft, root.encryptBackup)
+            onClicked: root.startBackup()
           }
           Button {
             visible: backup && backup.paired && !backup.jobRunning && backup.selectedBackupUdid !== ""
@@ -536,6 +591,7 @@ Panel {
           foreground: root.foreground
           text: t("hint.restoreIos")
         }
+      }
       }
 
       ConfirmDialog {
