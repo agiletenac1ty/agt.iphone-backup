@@ -75,7 +75,25 @@ class HelperTests(unittest.TestCase):
             outside.mkdir()
             os.chmod(outside, 0o755)
             mod.prepare_backup_dir(outside)
-            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+            original_uid = os.getuid
+            try:
+                os.getuid = lambda: outside.stat().st_uid + 1
+                with self.assertRaises(ValueError):
+                    mod.privatize_backup_dir(outside)
+            finally:
+                os.getuid = original_uid
+            original_chmod = os.chmod
+
+            def refuse_private(path, mode):
+                original_chmod(path, 0o755)
+
+            try:
+                os.chmod = refuse_private
+                with self.assertRaises(ValueError):
+                    mod.privatize_backup_dir(outside)
+            finally:
+                os.chmod = original_chmod
 
     def test_silent_backup_tool_stops_after_stall(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,6 +116,32 @@ class HelperTests(unittest.TestCase):
                 mod.STOP_GRACE = original_grace
             self.assertNotEqual(code, 0)
             self.assertLess(elapsed, 10)
+
+    def test_verbose_backup_tool_finishes_with_a_bounded_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "idevicebackup2"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 400 ]; do\n"
+                "  printf 'Backup [====] %s%%\\n' \"$((i % 100))\"\n"
+                "  i=$((i + 1))\n"
+                "done\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            original_path = os.environ.get("PATH", "")
+            original_queue = mod.OUTPUT_QUEUE_SIZE
+            try:
+                os.environ["PATH"] = tmp + os.pathsep + original_path
+                mod.OUTPUT_QUEUE_SIZE = 4
+                self.assertEqual(mod.OUTPUT_QUEUE_SIZE, 4)
+                code = mod.run_backup_tool(["backup", tmp], os.environ.copy())
+            finally:
+                os.environ["PATH"] = original_path
+                mod.OUTPUT_QUEUE_SIZE = original_queue
+            self.assertEqual(code, 0)
+            self.assertEqual(mod.queue.Queue(maxsize=mod.OUTPUT_QUEUE_SIZE).maxsize, 256)
 
     def test_percent_parse(self):
         self.assertEqual(mod.parse_percent("[====      ]  42% Finished"), 42.0)
