@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -152,6 +153,45 @@ class HelperTests(unittest.TestCase):
                 mod.STALL_TIMEOUT = original_stall
                 mod.STOP_GRACE = original_grace
             self.assertNotEqual(code, 0)
+            self.assertLess(elapsed, 10)
+
+    def test_backup_tool_closed_output_and_still_running_is_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "idevicebackup2"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "echo started\n"
+                "exec 1>&- 2>&-\n"
+                "sleep 30\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            original_path = os.environ.get("PATH", "")
+            original_stall = mod.STALL_TIMEOUT
+            original_grace = mod.STOP_GRACE
+            result = {}
+
+            def run():
+                result["code"] = mod.run_backup_tool(["backup", tmp], os.environ.copy())
+
+            try:
+                os.environ["PATH"] = tmp + os.pathsep + original_path
+                mod.STALL_TIMEOUT = 1
+                mod.STOP_GRACE = 1
+                started = time.monotonic()
+                worker = threading.Thread(target=run)
+                worker.start()
+                worker.join(10)
+                elapsed = time.monotonic() - started
+                if worker.is_alive():
+                    mod.stop_child_hard()
+                    worker.join(5)
+                    self.fail("backup tool kept running after it closed output")
+            finally:
+                os.environ["PATH"] = original_path
+                mod.STALL_TIMEOUT = original_stall
+                mod.STOP_GRACE = original_grace
+            self.assertNotEqual(result.get("code"), 0)
             self.assertLess(elapsed, 10)
 
     def test_verbose_backup_tool_finishes_with_a_bounded_queue(self):

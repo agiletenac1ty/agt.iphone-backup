@@ -619,7 +619,22 @@ def run_backup_tool(argv: list[str], env: dict, pass_fds: tuple[int, ...] = ()) 
                     "ok": False,
                 }
             )
-        code = CHILD.wait()
+        code = CHILD.poll()
+        if code is None:
+            exit_deadline = last_activity + stall_limit(last_message)
+            while code is None:
+                remaining = exit_deadline - time.monotonic()
+                if remaining <= 0:
+                    stalled = True
+                    stop_child_hard()
+                    code = CHILD.poll()
+                    break
+                try:
+                    code = CHILD.wait(timeout=min(1.0, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+        if code is None:
+            code = 1
     finally:
         if CHILD and CHILD.stdout:
             try:
