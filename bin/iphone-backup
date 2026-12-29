@@ -91,16 +91,39 @@ def requested_backup_dir(raw: str | None) -> Path:
     return path
 
 
+def reject_dot_components(path: Path) -> None:
+    for part in path.parts[1:]:
+        if part in ("", ".", ".."):
+            raise ValueError("Backup folder must be an absolute path")
+
+
+def refuse_symlink_components(path: Path) -> None:
+    current = Path("/")
+    for part in path.parts[1:]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("Backup folder cannot be a symlink")
+
+
 def resolve_backup_dir(raw: str | None) -> Path:
-    requested = requested_backup_dir(raw)
-    if requested.is_symlink():
-        raise ValueError("Backup folder cannot be a symlink")
-    path = requested.resolve()
-    if path == Path("/"):
+    path = requested_backup_dir(raw)
+    reject_dot_components(path)
+    if path == Path("/") or not path.parts[1:]:
         raise ValueError("Backup folder cannot be the filesystem root")
     if path == home_dir():
         raise ValueError("Backup folder cannot be the home directory itself")
-    if path.exists() and not path.is_dir():
+    refuse_symlink_components(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("Backup folder cannot be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
         raise ValueError("Backup folder must be a directory")
     return path
 
@@ -127,6 +150,7 @@ def privatize_backup_fd(fd: int) -> None:
 def open_backup_dir(path: Path, create: bool) -> int:
     if not path.is_absolute():
         raise ValueError("Backup folder must be an absolute path")
+    reject_dot_components(path)
     parts = path.parts[1:]
     if not parts:
         raise ValueError("Backup folder cannot be the filesystem root")

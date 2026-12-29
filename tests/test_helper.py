@@ -49,9 +49,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(tilde, resolved)
         with tempfile.TemporaryDirectory() as tmp:
             outside = mod.resolve_backup_dir(tmp + "/")
-            self.assertEqual(outside, Path(tmp).resolve())
+            self.assertEqual(outside, Path(tmp))
             quoted = mod.resolve_backup_dir('"' + tmp + '"')
-            self.assertEqual(quoted, Path(tmp).resolve())
+            self.assertEqual(quoted, Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "real"
             target.mkdir()
@@ -59,6 +59,8 @@ class HelperTests(unittest.TestCase):
             link.symlink_to(target)
             with self.assertRaises(ValueError):
                 mod.resolve_backup_dir(str(link))
+        with self.assertRaises(ValueError):
+            mod.resolve_backup_dir(str(mod.home_dir() / "Backups" / ".." / "iPhone"))
 
     def test_prepare_backup_dir_privacy(self):
         with tempfile.TemporaryDirectory(dir=mod.home_dir()) as tmp:
@@ -118,10 +120,17 @@ class HelperTests(unittest.TestCase):
             real_parent.mkdir()
             target = real_parent / "Backup"
             target.mkdir()
+            os.chmod(target, 0o755)
             link_parent = Path(tmp) / "link"
             link_parent.symlink_to(real_parent)
+            chosen = link_parent / "Backup"
             with self.assertRaises(ValueError):
-                mod.open_backup_dir(link_parent / "Backup", create=False)
+                mod.resolve_backup_dir(str(chosen))
+            with self.assertRaises(ValueError):
+                mod.open_backup_dir(chosen, create=False)
+            with self.assertRaises(ValueError):
+                mod.prepare_backup_dir(chosen)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
 
     def test_silent_backup_tool_stops_after_stall(self):
         with tempfile.TemporaryDirectory() as tmp:
